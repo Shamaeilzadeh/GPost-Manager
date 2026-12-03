@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+.venv/
+.env
+.env.*
+build/
+dist/
+portable-check/
+portable-smoke/
+data/
+*.db
+*.sqlite*
+*.csv
+*.xlsx
+*.zip
+*.exe
