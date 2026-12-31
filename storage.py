@@ -18,7 +18,11 @@ CREATE TABLE IF NOT EXISTS offers (
  guest INTEGER, insertion INTEGER, PRIMARY KEY(site,contact));
 CREATE TABLE IF NOT EXISTS posts (
  id INTEGER PRIMARY KEY, site INTEGER REFERENCES sites(id),
- url TEXT UNIQUE NOT NULL, published TEXT);
+ url TEXT UNIQUE NOT NULL, published TEXT, paid_price INTEGER);
+CREATE TABLE IF NOT EXISTS post_links (
+ id INTEGER PRIMARY KEY, post INTEGER NOT NULL REFERENCES posts(id) ON DELETE CASCADE,
+ anchor TEXT NOT NULL, target_url TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS post_links_post_idx ON post_links(post);
 """
 
 def address(value):
@@ -176,6 +180,9 @@ class Store:
         self.db.row_factory = sqlite3.Row
         self.db.execute('PRAGMA foreign_keys=ON')
         self.db.executescript(SCHEMA)
+        with self.db:
+            if not any(row[1] == "paid_price" for row in self.db.execute("PRAGMA table_info(posts)")):
+                self.db.execute("ALTER TABLE posts ADD COLUMN paid_price INTEGER")
 
     def query(self, sql, args=()):
         return self.db.execute(sql, args).fetchall()
@@ -228,6 +235,40 @@ class Store:
                         insertion=CASE WHEN ? THEN COALESCE(excluded.insertion,offers.insertion)
                         ELSE COALESCE(offers.insertion,excluded.insertion) END''',
                         (sid,cid,guest,insertion,replace,replace))
+
+    def post_links(self, post_id):
+        return self.query('SELECT anchor,target_url FROM post_links WHERE post=? ORDER BY id', (post_id,))
+
+    def save_post(self, post_id, value, published, paid_price, links, expected_site=None):
+        domain, url = address(value)
+        published = day(published)
+        paid_price = number(paid_price, 'price')
+        validated = []
+        for anchor, target in links:
+            anchor, target = clean(anchor), clean(target)
+            if not anchor and not target:
+                continue
+            if not anchor or not target:
+                raise ValueError('Each backlink needs both anchor text and a target URL.')
+            if '://' not in target:
+                target = 'https://' + target
+            address(target)  # Validate without stripping www, the query or fragment.
+            validated.append((anchor, target))
+        with self.write():
+            if expected_site is not None:
+                if self.query('SELECT domain FROM sites WHERE id=?', (expected_site,))[0][0] != domain:
+                    raise ValueError('This URL belongs to a different domain. Use the Published posts page to add it.')
+            sid = self.site(domain)
+            if post_id is None:
+                post_id = self.db.execute('INSERT INTO posts(site,url,published,paid_price) VALUES (?,?,?,?)',
+                                          (sid,url,published,paid_price)).lastrowid
+            else:
+                self.db.execute('UPDATE posts SET site=?,url=?,published=?,paid_price=? WHERE id=?',
+                                (sid,url,published,paid_price,post_id))
+                self.db.execute('DELETE FROM post_links WHERE post=?', (post_id,))
+            self.db.executemany('INSERT INTO post_links(post,anchor,target_url) VALUES (?,?,?)',
+                                [(post_id,anchor,target) for anchor,target in validated])
+        return post_id
 
     def directory(self):
         return self.query('''SELECT s.*, (SELECT MIN(guest) FROM offers WHERE site=s.id) guest,
