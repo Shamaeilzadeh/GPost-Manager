@@ -177,7 +177,7 @@ class App:
                 if value in ('','-','—'):
                     unknown.append(row)
                     continue
-                if key in ('score','traffic','guest','insertion','posts','sites','missing','row_number'):
+                if key in ('score','traffic','guest','insertion','paid','links','posts','sites','missing','row_number'):
                     parsed=Decimal(value.split(' · ',1)[0].replace('$','').replace(',',''))
                 else:
                     parsed=value.casefold()
@@ -556,7 +556,8 @@ class App:
                      self.control(filters,'Max. AS',upper,None,8)]
         status=self.label(self.body,'')
         status.pack(anchor='w')
-        columns=[('domain','Domain',160),('url','Published URL',450),('date','Published on',115)]
+        columns=[('domain','Domain',150),('url','Published URL',350),('date','Published on',105),
+                 ('paid','Paid (USD)',90),('links','Backlinks',75)]
         if sid is None:
             columns.insert(2,('score','Authority',80))
         tree=self.tree(self.body,columns,height=4 if sid else 10)
@@ -567,7 +568,9 @@ class App:
             except ValueError as exc:
                 status.configure(text=str(exc))
                 return
-            rows=self.store.query("""SELECT p.*,s.domain,s.score FROM posts p JOIN sites s ON p.site=s.id
+            rows=self.store.query("""SELECT p.*,s.domain,s.score,
+                (SELECT COUNT(*) FROM post_links l WHERE l.post=p.id) link_count
+                FROM posts p JOIN sites s ON p.site=s.id
                 WHERE (? IS NULL OR p.site=?) ORDER BY p.published DESC,p.id DESC""",(sid,sid))
             entries=[]
             for r in rows:
@@ -576,7 +579,7 @@ class App:
                 values=[r['domain'],r['url']]
                 if sid is None:
                     values.append(r['score'] if r['score'] is not None else '—')
-                values.append(r['published'] or '—')
+                values.extend([r['published'] or '—',price(r['paid_price']),r['link_count']])
                 entries.append((r['id'],values))
             self.populate(tree,entries)
             status.configure(text=f'{len(entries):,} published URLs')
@@ -588,27 +591,78 @@ class App:
         actions=self.toolbar(self.body)
         self.btn(actions,'Open URL',lambda:self.act(tree,open_post))
         self.btn(actions,'Copy URL',lambda:self.act(tree,lambda pid:self.copy(self.record('posts',pid)['url'])))
-        self.btn(actions,'Edit post',lambda:self.act(tree,lambda pid:self.edit_post(pid,sid,after)))
+        self.btn(actions,'Edit post & backlinks',lambda:self.act(tree,lambda pid:self.edit_post(pid,sid,after)),True)
         self.btn(actions,'Remove post',lambda:self.act(tree,lambda pid:self.remove_post(pid,after)))
         refresh()
 
     def edit_post(self,pid,sid,after):
-        row=self.record('posts',pid) if pid else dict(url='',published=None)
-        def save(value,published):
-            if not clean(value):
-                raise ValueError('Enter the published URL.')
-            domain,url=address(value)
-            published=day(published)
-            if sid is not None and self.record('sites',sid)['domain']!=domain:
-                raise ValueError('This URL belongs to a different domain. Use the Published posts page to add it.')
-            with self.store.write():
-                site=self.store.site(domain)
-                if pid:
-                    self.store.db.execute('UPDATE posts SET site=?,url=?,published=? WHERE id=?',(site,url,published,pid))
-                else:
-                    self.store.db.execute('INSERT INTO posts(site,url,published) VALUES (?,?,?)',(site,url,published))
+        row=self.record('posts',pid) if pid else dict(url='',published=None,paid_price=None)
+        dialog=tk.Toplevel(self.root)
+        dialog.title('Edit published post' if pid else 'Add published post')
+        dialog.configure(bg=BG)
+        dialog.geometry('900x640')
+        dialog.minsize(720,500)
+        dialog.transient(self.root)
+        dialog.grab_set()
+        frame=tk.Frame(dialog,bg=BG,padx=22,pady=18)
+        frame.pack(fill='both',expand=True)
+        self.label(frame,'Published post',17,strong=True).pack(anchor='w',pady=(0,8))
+        url=tk.StringVar(value=row['url'])
+        published=tk.StringVar(value=clean(row['published']))
+        paid=tk.StringVar(value=DecimalPrice(row['paid_price']))
+        self.control(self.toolbar(frame),'Published URL',url).focus_set()
+        fields=self.toolbar(frame)
+        self.control(fields,'Published on (YYYY-MM-DD)',published)
+        self.control(fields,'Final purchase price (USD)',paid)
+        self.label(frame,'Backlinks',15,strong=True).pack(anchor='w',pady=(8,3))
+        self.label(frame,'Add as many anchor texts and target URLs as needed.').pack(anchor='w',pady=(0,8))
+        container=tk.Frame(frame,bg=PAPER,highlightthickness=1,highlightbackground='#e4e7ec')
+        container.pack(fill='both',expand=True)
+        canvas=tk.Canvas(container,bg=PAPER,highlightthickness=0)
+        scrollbar=ttk.Scrollbar(container,orient='vertical',command=canvas.yview)
+        canvas.configure(yscrollcommand=scrollbar.set)
+        scrollbar.pack(side='right',fill='y')
+        canvas.pack(side='left',fill='both',expand=True)
+        rows=tk.Frame(canvas,bg=PAPER,padx=10,pady=8)
+        window=canvas.create_window((0,0),window=rows,anchor='nw')
+        rows.bind('<Configure>',lambda _:canvas.configure(scrollregion=canvas.bbox('all')))
+        canvas.bind('<Configure>',lambda event:canvas.itemconfigure(window,width=event.width))
+        pairs=[]
+        def add_link(anchor='',target=''):
+            line=tk.Frame(rows,bg=PAPER)
+            line.pack(fill='x',pady=5)
+            a,t=tk.StringVar(value=anchor),tk.StringVar(value=target)
+            pair=(a,t,line)
+            pairs.append(pair)
+            def remove():
+                pairs.remove(pair)
+                line.destroy()
+            self.btn(line,'Remove',remove)
+            self.control(line,'Anchor text',a,None,22)
+            self.control(line,'Target URL',t,None,42)
+            canvas.update_idletasks()
+            canvas.yview_moveto(1)
+        for link in self.store.post_links(pid) if pid else []:
+            add_link(link['anchor'],link['target_url'])
+        if not pairs:
+            add_link()
+        add_bar=self.toolbar(frame)
+        self.btn(add_bar,'+ Add backlink',add_link,side='left')
+        buttons=self.toolbar(frame)
+        def submit():
+            try:
+                if not clean(url.get()):
+                    raise ValueError('Enter the published URL.')
+                self.store.save_post(pid,url.get(),published.get(),paid.get(),
+                                     [(a.get(),t.get()) for a,t,_ in pairs],sid)
+            except (ValueError,sqlite3.Error,UnicodeError) as exc:
+                messagebox.showerror('Could not save',str(exc),parent=dialog)
+                return
+            dialog.destroy()
             after()
-        self.form('Edit post' if pid else 'Add published post',[('Published URL',row['url']),('Published on (YYYY-MM-DD)',row['published'])],save)
+        self.btn(buttons,'Save post',submit,True)
+        self.btn(buttons,'Cancel',dialog.destroy)
+        dialog.bind('<Escape>',lambda _:dialog.destroy())
 
     def remove_post(self,pid,after):
         if messagebox.askyesno('Remove post','Remove this URL from publication history?',parent=self.root):
